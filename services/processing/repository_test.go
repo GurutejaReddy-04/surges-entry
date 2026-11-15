@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"testing"
 	"time"
 )
@@ -55,5 +56,79 @@ func TestPostgresEventRepository_SaveProcessedEvent_NilPool(t *testing.T) {
 	}
 	if inserted {
 		t.Error("expected inserted to be false on nil pool error")
+	}
+}
+
+func TestOutboxStatusConstantsAndTypes(t *testing.T) {
+	var _ EventRepository = (*PostgresEventRepository)(nil)
+	var _ OutboxStore = (*PostgresEventRepository)(nil)
+
+	if OutboxStatusPending != "pending" {
+		t.Errorf("expected OutboxStatusPending = 'pending', got %q", OutboxStatusPending)
+	}
+	if OutboxStatusInFlight != "in_flight" {
+		t.Errorf("expected OutboxStatusInFlight = 'in_flight', got %q", OutboxStatusInFlight)
+	}
+	if OutboxStatusSent != "sent" {
+		t.Errorf("expected OutboxStatusSent = 'sent', got %q", OutboxStatusSent)
+	}
+	if OutboxStatusDead != "dead" {
+		t.Errorf("expected OutboxStatusDead = 'dead', got %q", OutboxStatusDead)
+	}
+
+	res := SaveResult{Inserted: true, RedisCommitted: false}
+	if !res.Inserted || res.RedisCommitted {
+		t.Errorf("unexpected SaveResult: %+v", res)
+	}
+
+	rec := OutboxAlertRecord{
+		ID: 42,
+		OutboxAlert: OutboxAlert{
+			TraceID:        "trace-1",
+			UserID:         "user-1",
+			EventType:      "spike",
+			EventValue:     250.5,
+			EventTimestamp: time.Unix(1700000000, 0).UTC(),
+			Traceparent:    "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+			Tracestate:     "congo=t61rcWkgMzE",
+		},
+		Attempts:   2,
+		LeaseToken: 7,
+	}
+	if rec.ID != 42 || rec.TraceID != "trace-1" || rec.Attempts != 2 || rec.LeaseToken != 7 {
+		t.Errorf("unexpected OutboxAlertRecord: %+v", rec)
+	}
+}
+
+func TestPostgresEventRepository_NilPoolMethods(t *testing.T) {
+	repo := &PostgresEventRepository{pool: nil, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	ctx := context.Background()
+
+	if err := repo.Ping(ctx); err == nil {
+		t.Error("expected error from Ping on nil pool, got nil")
+	}
+	if err := repo.MarkRedisCommitted(ctx, "trace-1"); err == nil {
+		t.Error("expected error from MarkRedisCommitted on nil pool, got nil")
+	}
+	if claimed, err := repo.ClaimAlertOutbox(ctx, 10, 30*time.Second); err == nil || claimed != nil {
+		t.Errorf("expected error and nil slice from ClaimAlertOutbox on nil pool, got (%v, %v)", claimed, err)
+	}
+	if err := repo.CompleteAlertOutbox(ctx, 1, 7); err == nil {
+		t.Error("expected error from CompleteAlertOutbox on nil pool, got nil")
+	}
+	if err := repo.RescheduleAlertOutbox(ctx, 1, 7, 1, time.Now().UTC().Add(time.Second), "boom", false); err == nil {
+		t.Error("expected error from RescheduleAlertOutbox on nil pool, got nil")
+	}
+}
+
+func TestOutboxSQL_LeaseFencing(t *testing.T) {
+	if !strings.Contains(claimAlertOutboxQuery, "lease_token = o.lease_token + 1") {
+		t.Errorf("expected claimAlertOutboxQuery to increment lease_token, got:\n%s", claimAlertOutboxQuery)
+	}
+	if !strings.Contains(completeAlertOutboxQuery, "AND status = 'in_flight'") || !strings.Contains(completeAlertOutboxQuery, "AND lease_token = $2") {
+		t.Errorf("expected completeAlertOutboxQuery to fence on status = 'in_flight' and lease_token, got:\n%s", completeAlertOutboxQuery)
+	}
+	if !strings.Contains(rescheduleAlertOutboxQuery, "AND status = 'in_flight'") || !strings.Contains(rescheduleAlertOutboxQuery, "AND lease_token = $6") {
+		t.Errorf("expected rescheduleAlertOutboxQuery to fence on status = 'in_flight' and lease_token, got:\n%s", rescheduleAlertOutboxQuery)
 	}
 }
