@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,8 +16,9 @@ import (
 
 	eventpb "surges-entry/proto/gen/event"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	"google.golang.org/grpc/health/grpc_health_v1"
@@ -54,61 +58,76 @@ func (m *mockHotStateStore) CommitEvent(ctx context.Context, userID string, valu
 	return m.commitErr
 }
 
-func (m *mockHotStateStore) UpdateAndComputeAverage(ctx context.Context, userID string, value float64, traceID string) *float64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.invocations++
-	m.calledUser = userID
-	m.calledValue = value
-	m.calledTrace = traceID
-	return m.returnAvg
-}
-
 func (m *mockHotStateStore) Close() error {
 	return nil
 }
 
 type mockEventRepository struct {
-	mu             sync.Mutex
-	savedRecord    *ProcessedEventRecord
-	returnErr      error
-	isDuplicate    bool
+	mu                sync.Mutex
+	savedRecord       *ProcessedEventRecord
+	savedAlert        *OutboxAlert
+	saveResult        SaveResult
+	saveResultSet     bool
+	returnErr         error
+	isDuplicate       bool
+	redisCommitted    bool
+	markRedisCalls    int
+	markRedisTraceIDs []string
+	markRedisErr      error
+	pingErr           error
 }
 
-func (m *mockEventRepository) SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord) (bool, error) {
+func (m *mockEventRepository) SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord, alert *OutboxAlert) (SaveResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.savedRecord = record
+	m.savedAlert = alert
 	if m.returnErr != nil {
-		return false, m.returnErr
+		return SaveResult{}, m.returnErr
+	}
+	if m.saveResultSet {
+		return m.saveResult, nil
 	}
 	if m.isDuplicate {
-		return false, nil
+		return SaveResult{Inserted: false, RedisCommitted: m.redisCommitted}, nil
 	}
-	return true, nil
+	return SaveResult{Inserted: true, RedisCommitted: false}, nil
+}
+
+func (m *mockEventRepository) Ping(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pingErr
+}
+
+func (m *mockEventRepository) MarkRedisCommitted(ctx context.Context, traceID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.markRedisCalls++
+	m.markRedisTraceIDs = append(m.markRedisTraceIDs, traceID)
+	return m.markRedisErr
+}
+
+func (m *mockEventRepository) ClaimAlertOutbox(ctx context.Context, limit int, leaseTTL time.Duration) ([]OutboxAlertRecord, error) {
+	return nil, nil
+}
+
+func (m *mockEventRepository) CompleteAlertOutbox(ctx context.Context, id int64, leaseToken int64) error {
+	return nil
+}
+
+func (m *mockEventRepository) RescheduleAlertOutbox(ctx context.Context, id int64, leaseToken int64, attempts int, nextAttempt time.Time, lastErr string, dead bool) error {
+	return nil
 }
 
 func (m *mockEventRepository) Close() {}
 
-type mockNotificationClient struct {
-	mu         sync.Mutex
-	sentAlerts []*eventpb.AlertRequest
-	sentCtxs   []context.Context
-	returnErr  error
+type mockAlertNotifier struct {
+	notifyCount atomic.Int32
 }
 
-func (m *mockNotificationClient) SendAlert(ctx context.Context, in *eventpb.AlertRequest, opts ...grpc.CallOption) (*eventpb.AlertResponse, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.sentAlerts = append(m.sentAlerts, in)
-	m.sentCtxs = append(m.sentCtxs, ctx)
-	if m.returnErr != nil {
-		return nil, m.returnErr
-	}
-	return &eventpb.AlertResponse{
-		Success: true,
-		Message: "alert received",
-	}, nil
+func (m *mockAlertNotifier) Notify() {
+	m.notifyCount.Add(1)
 }
 
 func testLogger() *slog.Logger {
@@ -123,16 +142,15 @@ func testConfig() Config {
 	}
 }
 
-func TestProcessEvent_SuccessWithRollingAvgAndNotification(t *testing.T) {
+func TestProcessEvent_SuccessWithRollingAvgAndOutboxNotification(t *testing.T) {
 	avg := 50.0
 	mockHotState := &mockHotStateStore{returnAvg: &avg}
 	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
 
-	// 1. Non-anomalous event: value 60 <= 50.0 * 1.5 (75.0) -> No alert
+	// 1. Non-anomalous event: value 60 <= 50.0 * 1.5 (75.0) -> No outbox alert or Notify()
 	reqNormal := &eventpb.Event{
 		UserId:    "user-100",
 		EventType: "transaction",
@@ -152,25 +170,28 @@ func TestProcessEvent_SuccessWithRollingAvgAndNotification(t *testing.T) {
 		t.Errorf("expected is_anomaly=false for normal value")
 	}
 
-	// Wait briefly for worker queue check
-	time.Sleep(50 * time.Millisecond)
-	mockNotif.mu.Lock()
-	if len(mockNotif.sentAlerts) != 0 {
-		t.Errorf("expected 0 alerts sent for normal event, got %d", len(mockNotif.sentAlerts))
+	mockRepo.mu.Lock()
+	if mockRepo.savedAlert != nil {
+		t.Errorf("expected nil OutboxAlert for normal event, got %+v", mockRepo.savedAlert)
 	}
-	mockNotif.mu.Unlock()
+	if mockRepo.markRedisCalls != 1 {
+		t.Errorf("expected 1 MarkRedisCommitted call, got %d", mockRepo.markRedisCalls)
+	}
+	mockRepo.mu.Unlock()
 
-	// Verify CommitEvent was called with isAnomaly=false
+	if mockNotifier.notifyCount.Load() != 0 {
+		t.Errorf("expected 0 Notify calls for normal event, got %d", mockNotifier.notifyCount.Load())
+	}
 	if mockHotState.committedAnomaly {
 		t.Errorf("expected committedAnomaly=false for normal value")
 	}
 
-	// 2. Anomalous event: value 80 > 50.0 * 1.5 (75.0) -> Alert queued
+	// 2. Anomalous event: value 80 > 50.0 * 1.5 (75.0) -> OutboxAlert saved + Notify() called
 	reqAnomaly := &eventpb.Event{
 		UserId:    "user-100",
 		EventType: "transaction",
 		Value:     80.0,
-		Timestamp: time.Now().Unix(),
+		Timestamp: 1700000200,
 		TraceId:   "trace-anomaly-1",
 	}
 
@@ -181,63 +202,318 @@ func TestProcessEvent_SuccessWithRollingAvgAndNotification(t *testing.T) {
 	if !resAnomaly.IsAnomaly {
 		t.Errorf("expected is_anomaly=true for anomaly value")
 	}
-
-	// Verify CommitEvent was called with isAnomaly=true (outlier filtering)
 	if !mockHotState.committedAnomaly {
 		t.Errorf("expected committedAnomaly=true for anomaly value")
 	}
 
-	// Wait for background worker to dispatch
-	time.Sleep(100 * time.Millisecond)
-	mockNotif.mu.Lock()
-	defer mockNotif.mu.Unlock()
-	if len(mockNotif.sentAlerts) != 1 {
-		t.Fatalf("expected 1 alert sent for anomaly, got %d", len(mockNotif.sentAlerts))
+	mockRepo.mu.Lock()
+	alert := mockRepo.savedAlert
+	markCalls := mockRepo.markRedisCalls
+	mockRepo.mu.Unlock()
+
+	if alert == nil {
+		t.Fatal("expected non-nil OutboxAlert passed to SaveProcessedEvent for anomaly")
 	}
-	alert := mockNotif.sentAlerts[0]
-	if alert.UserId != "user-100" || alert.EventValue != 80.0 || alert.TraceId != "trace-anomaly-1" {
-		t.Errorf("unexpected alert payload: %+v", alert)
+	if alert.UserID != "user-100" || alert.EventType != "transaction" || alert.EventValue != 80.0 || alert.TraceID != "trace-anomaly-1" {
+		t.Errorf("unexpected OutboxAlert payload: %+v", alert)
+	}
+	if alert.EventTimestamp.Unix() != 1700000200 {
+		t.Errorf("expected OutboxAlert timestamp 1700000200, got %d", alert.EventTimestamp.Unix())
+	}
+	if markCalls != 2 {
+		t.Errorf("expected 2 MarkRedisCommitted calls, got %d", markCalls)
+	}
+	if mockNotifier.notifyCount.Load() != 1 {
+		t.Fatalf("expected 1 Notify call for anomaly, got %d", mockNotifier.notifyCount.Load())
 	}
 }
 
-func TestProcessEvent_NotificationFailureDoesNotFailGRPC(t *testing.T) {
+func TestProcessEvent_AnomalyPopulatesOutboxW3CTraceContext(t *testing.T) {
+	prevProp := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+	defer otel.SetTextMapPropagator(prevProp)
+
 	avg := 50.0
 	mockHotState := &mockHotStateStore{returnAvg: &avg}
 	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{
-		returnErr: errors.New("notification service connection refused"),
-	}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+	traceIDHex := "4bf92f3577b34da6a3ce929d0e0e4736"
+	traceID, _ := trace.TraceIDFromHex(traceIDHex)
+	ts, err := trace.ParseTraceState("rojo=00f067aa0ba902b7")
+	if err != nil {
+		t.Fatalf("failed to parse trace state: %v", err)
+	}
+	spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    traceID,
+		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+		TraceFlags: trace.FlagsSampled,
+		TraceState: ts,
+	})
+	ctx := trace.ContextWithSpanContext(context.Background(), spanCtx)
 
 	reqAnomaly := &eventpb.Event{
-		UserId:    "user-101",
+		UserId:    "user-otel-test",
 		EventType: "transaction",
-		Value:     85.0, // Anomaly
+		Value:     150.0,
 		Timestamp: time.Now().Unix(),
-		TraceId:   "trace-notif-fail",
+		TraceId:   traceIDHex,
 	}
 
-	res, err := processor.ProcessEvent(context.Background(), reqAnomaly)
+	if _, err := processor.ProcessEvent(ctx, reqAnomaly); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	mockRepo.mu.Lock()
+	alert := mockRepo.savedAlert
+	mockRepo.mu.Unlock()
+
+	if alert == nil {
+		t.Fatal("expected non-nil OutboxAlert")
+	}
+	expectedTraceparent := "00-" + traceIDHex + "-0102030405060708-01"
+	if alert.Traceparent != expectedTraceparent {
+		t.Errorf("expected Traceparent %q, got %q", expectedTraceparent, alert.Traceparent)
+	}
+	if alert.Tracestate != "rojo=00f067aa0ba902b7" {
+		t.Errorf("expected Tracestate %q, got %q", "rojo=00f067aa0ba902b7", alert.Tracestate)
+	}
+	if mockNotifier.notifyCount.Load() != 1 {
+		t.Errorf("expected 1 Notify call, got %d", mockNotifier.notifyCount.Load())
+	}
+}
+
+func TestProcessEvent_DuplicateReplayWithUncommittedRedisRecoversHotState(t *testing.T) {
+	avg := 50.0
+	mockHotState := &mockHotStateStore{returnAvg: &avg}
+	mockRepo := &mockEventRepository{
+		saveResultSet: true,
+		saveResult: SaveResult{
+			Inserted:       false,
+			RedisCommitted: false,
+		},
+	}
+	mockNotifier := &mockAlertNotifier{}
+
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+	req := &eventpb.Event{
+		UserId:    "user-recover",
+		EventType: "transaction",
+		Value:     500.0, // Anomaly
+		Timestamp: time.Now().Unix(),
+		TraceId:   "trace-recover-redis",
+	}
+
+	res, err := processor.ProcessEvent(context.Background(), req)
 	if err != nil {
-		t.Fatalf("expected gRPC call to succeed even if notification fails, got %v", err)
+		t.Fatalf("unexpected error on recovery replay: %v", err)
 	}
 	if !res.Success {
-		t.Errorf("expected success=true")
+		t.Fatal("expected success=true")
 	}
 
-	// Allow worker time to attempt dispatch and log warning
-	time.Sleep(50 * time.Millisecond)
+	if mockHotState.committedCount != 1 {
+		t.Fatalf("expected 1 Redis CommitEvent call for uncommitted duplicate replay, got %d", mockHotState.committedCount)
+	}
+	mockRepo.mu.Lock()
+	markCalls := mockRepo.markRedisCalls
+	markTraceIDs := append([]string(nil), mockRepo.markRedisTraceIDs...)
+	mockRepo.mu.Unlock()
+	if markCalls != 1 || len(markTraceIDs) != 1 || markTraceIDs[0] != "trace-recover-redis" {
+		t.Fatalf("expected MarkRedisCommitted(['trace-recover-redis']), got calls=%d ids=%v", markCalls, markTraceIDs)
+	}
+	if mockNotifier.notifyCount.Load() != 0 {
+		t.Fatalf("expected 0 Notify calls on duplicate replay, got %d", mockNotifier.notifyCount.Load())
+	}
+
+	t.Run("preserves persisted is_anomaly verdict on replay when Redis is degraded or average shifted", func(t *testing.T) {
+		mockHotState := &mockHotStateStore{returnAvg: nil}
+		mockRepo := &mockEventRepository{
+			saveResultSet: true,
+			saveResult: SaveResult{
+				Inserted:       false,
+				RedisCommitted: false,
+				IsAnomaly:      true,
+			},
+		}
+		mockNotifier := &mockAlertNotifier{}
+		processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+		// Value 50.0 < FallbackThreshold (1000.0) so re-evaluation would yield false if DB verdict were ignored.
+		res, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+			UserId:    "user-recover-anom",
+			EventType: "spike",
+			Value:     50.0,
+			Timestamp: time.Now().Unix(),
+			TraceId:   "trace-recover-persisted-anom",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.IsAnomaly {
+			t.Fatalf("expected persisted IsAnomaly=true on replay, got false")
+		}
+		if !mockHotState.committedAnomaly {
+			t.Fatalf("expected CommitEvent to receive persisted isAnomaly=true so outlier is not pushed into window")
+		}
+	})
+}
+
+func TestProcessEvent_DuplicateReplayWithCommittedRedisSkipsCommitAndNotify(t *testing.T) {
+	avg := 50.0
+	mockHotState := &mockHotStateStore{returnAvg: &avg}
+	mockRepo := &mockEventRepository{
+		saveResultSet: true,
+		saveResult: SaveResult{
+			Inserted:       false,
+			RedisCommitted: true,
+		},
+	}
+	mockNotifier := &mockAlertNotifier{}
+
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+	req := &eventpb.Event{
+		UserId:    "user-dup-committed",
+		EventType: "transaction",
+		Value:     500.0, // Anomaly
+		Timestamp: time.Now().Unix(),
+		TraceId:   "trace-already-committed",
+	}
+
+	res, err := processor.ProcessEvent(context.Background(), req)
+	if err != nil {
+		t.Fatalf("unexpected error on duplicate replay: %v", err)
+	}
+	if !res.Success {
+		t.Fatal("expected success=true")
+	}
+	if mockHotState.committedCount != 0 {
+		t.Fatalf("expected 0 Redis CommitEvent calls when RedisCommitted=true, got %d", mockHotState.committedCount)
+	}
+	mockRepo.mu.Lock()
+	markCalls := mockRepo.markRedisCalls
+	mockRepo.mu.Unlock()
+	if markCalls != 0 {
+		t.Fatalf("expected 0 MarkRedisCommitted calls when RedisCommitted=true, got %d", markCalls)
+	}
+	if mockNotifier.notifyCount.Load() != 0 {
+		t.Fatalf("expected 0 Notify calls for duplicate anomaly, got %d", mockNotifier.notifyCount.Load())
+	}
+}
+
+func TestProcessEvent_CommitEventFailureSkipsMarkRedisCommitted(t *testing.T) {
+	avg := 50.0
+	mockHotState := &mockHotStateStore{
+		returnAvg: &avg,
+		commitErr: errors.New("redis connection refused"),
+	}
+	mockRepo := &mockEventRepository{
+		saveResultSet: true,
+		saveResult: SaveResult{
+			Inserted:       true,
+			RedisCommitted: false,
+		},
+	}
+	mockNotifier := &mockAlertNotifier{}
+
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+	req := &eventpb.Event{
+		UserId:    "user-redis-fail",
+		EventType: "transaction",
+		Value:     500.0,
+		Timestamp: time.Now().Unix(),
+		TraceId:   "trace-redis-fail",
+	}
+
+	res, err := processor.ProcessEvent(context.Background(), req)
+	if err != nil {
+		t.Fatalf("expected RPC to succeed when Redis CommitEvent fails after DB commit, got %v", err)
+	}
+	if !res.Success {
+		t.Fatal("expected success=true")
+	}
+	if mockHotState.committedCount != 3 {
+		t.Fatalf("expected 3 CommitEvent retry attempts, got %d", mockHotState.committedCount)
+	}
+	mockRepo.mu.Lock()
+	markCalls := mockRepo.markRedisCalls
+	mockRepo.mu.Unlock()
+	if markCalls != 0 {
+		t.Fatalf("expected MarkRedisCommitted NOT to be called when CommitEvent fails, got %d calls", markCalls)
+	}
+	// Newly inserted anomaly still wakes OutboxRelay because alert_outbox was committed in Postgres.
+	if mockNotifier.notifyCount.Load() != 1 {
+		t.Fatalf("expected 1 Notify call for newly inserted anomaly, got %d", mockNotifier.notifyCount.Load())
+	}
+}
+
+func TestProcessEvent_MarkRedisCommittedErrorDoesNotFailRPC(t *testing.T) {
+	avg := 50.0
+	mockHotState := &mockHotStateStore{returnAvg: &avg}
+	mockRepo := &mockEventRepository{
+		markRedisErr: errors.New("temporary db error"),
+	}
+	mockNotifier := &mockAlertNotifier{}
+
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
+
+	res, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+		UserId:    "user-mark-warn",
+		EventType: "transaction",
+		Value:     60.0,
+		Timestamp: time.Now().Unix(),
+		TraceId:   "trace-mark-warn",
+	})
+	if err != nil {
+		t.Fatalf("expected RPC to succeed even if MarkRedisCommitted returns error, got %v", err)
+	}
+	if !res.Success {
+		t.Fatal("expected success=true")
+	}
+	mockRepo.mu.Lock()
+	markCalls := mockRepo.markRedisCalls
+	mockRepo.mu.Unlock()
+	if markCalls != 1 {
+		t.Fatalf("expected 1 MarkRedisCommitted call, got %d", markCalls)
+	}
+}
+
+func TestProcessEvent_NilAlertNotifierSafe(t *testing.T) {
+	avg := 50.0
+	mockHotState := &mockHotStateStore{returnAvg: &avg}
+	mockRepo := &mockEventRepository{}
+
+	processor := NewEventProcessor(mockHotState, mockRepo, nil, testConfig(), testLogger())
+
+	res, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+		UserId:    "user-nil-notifier",
+		EventType: "transaction",
+		Value:     500.0,
+		Timestamp: time.Now().Unix(),
+		TraceId:   "trace-nil-notifier",
+	})
+	if err != nil {
+		t.Fatalf("expected no error with nil alertNotifier, got %v", err)
+	}
+	if !res.Success || !res.IsAnomaly {
+		t.Fatalf("expected success=true and is_anomaly=true, got %+v", res)
+	}
 }
 
 func TestProcessEvent_GracefulDegradationOnRedisFailure(t *testing.T) {
 	mockHotState := &mockHotStateStore{returnAvg: nil} // nil simulates Redis down
 	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
 
 	// Value 1500.0 > FallbackThreshold (1000.0) -> Fallback detects anomaly
 	reqFallbackAnomaly := &eventpb.Event{
@@ -256,7 +532,6 @@ func TestProcessEvent_GracefulDegradationOnRedisFailure(t *testing.T) {
 		t.Errorf("expected fallback logic to detect anomaly for 1500.0 > 1000.0")
 	}
 
-	// Verify DB record persisted rolling_avg = nil
 	mockRepo.mu.Lock()
 	defer mockRepo.mu.Unlock()
 	if mockRepo.savedRecord == nil {
@@ -264,6 +539,12 @@ func TestProcessEvent_GracefulDegradationOnRedisFailure(t *testing.T) {
 	}
 	if mockRepo.savedRecord.RollingAvg != nil {
 		t.Errorf("expected rolling_avg to be nil in DB when Redis fails, got %v", *mockRepo.savedRecord.RollingAvg)
+	}
+	if mockRepo.savedAlert == nil {
+		t.Errorf("expected OutboxAlert to be passed for fallback anomaly")
+	}
+	if mockNotifier.notifyCount.Load() != 1 {
+		t.Errorf("expected 1 Notify call, got %d", mockNotifier.notifyCount.Load())
 	}
 }
 
@@ -273,10 +554,9 @@ func TestProcessEvent_DatabaseFailureReturnsGRPCError(t *testing.T) {
 	mockRepo := &mockEventRepository{
 		returnErr: errors.New("connection to PostgreSQL pool timed out"),
 	}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
 
 	req := &eventpb.Event{
 		UserId:    "user-103",
@@ -302,15 +582,16 @@ func TestProcessEvent_DatabaseFailureReturnsGRPCError(t *testing.T) {
 		t.Errorf("expected code Unavailable, got %v", st.Code())
 	}
 
-	// Dual-write consistency verification: When DB fails, Redis CommitEvent is NEVER called!
 	if mockHotState.committedCount != 0 {
 		t.Errorf("expected 0 Redis commits when DB fails, got %d", mockHotState.committedCount)
+	}
+	if mockNotifier.notifyCount.Load() != 0 {
+		t.Errorf("expected 0 Notify calls when DB fails, got %d", mockNotifier.notifyCount.Load())
 	}
 }
 
 func TestProcessEvent_ValidationErrors(t *testing.T) {
-	processor := NewEventProcessor(&mockHotStateStore{}, &mockEventRepository{}, &mockNotificationClient{}, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(&mockHotStateStore{}, &mockEventRepository{}, &mockAlertNotifier{}, testConfig(), testLogger())
 
 	tests := []struct {
 		name string
@@ -381,54 +662,6 @@ func TestProcessEvent_ValidationErrors(t *testing.T) {
 	}
 }
 
-func TestProcessEvent_WorkerTraceContextPropagation(t *testing.T) {
-	avg := 50.0
-	mockHotState := &mockHotStateStore{returnAvg: &avg}
-	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
-
-	// Inject active span into context
-	traceIDHex := "4bf92f3577b34da6a3ce929d0e0e4736"
-	traceID, _ := trace.TraceIDFromHex(traceIDHex)
-	spanCtx := trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    traceID,
-		SpanID:     trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
-		TraceFlags: trace.FlagsSampled,
-	})
-	ctx := trace.ContextWithSpanContext(context.Background(), spanCtx)
-
-	reqAnomaly := &eventpb.Event{
-		UserId:    "user-otel-test",
-		EventType: "transaction",
-		Value:     150.0, // Anomaly > 50*1.5
-		Timestamp: time.Now().Unix(),
-		TraceId:   traceIDHex,
-	}
-
-	_, err := processor.ProcessEvent(ctx, reqAnomaly)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-
-	// Allow worker time to execute
-	time.Sleep(100 * time.Millisecond)
-
-	mockNotif.mu.Lock()
-	defer mockNotif.mu.Unlock()
-	if len(mockNotif.sentCtxs) != 1 {
-		t.Fatalf("expected 1 sent alert context, got %d", len(mockNotif.sentCtxs))
-	}
-
-	// Verify worker context preserved the parent OpenTelemetry span
-	workerSpan := trace.SpanFromContext(mockNotif.sentCtxs[0])
-	if workerSpan.SpanContext().TraceID().String() != traceIDHex {
-		t.Errorf("expected worker trace ID %s, got %s", traceIDHex, workerSpan.SpanContext().TraceID().String())
-	}
-}
-
 func TestHealthCheck(t *testing.T) {
 	healthServer := health.NewServer()
 	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
@@ -443,38 +676,6 @@ func TestHealthCheck(t *testing.T) {
 
 	if resp.Status != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Errorf("expected status SERVING, got %v", resp.Status)
-	}
-}
-
-func TestProcessEvent_AlertQueueFull(t *testing.T) {
-	avg := 50.0
-	mockHotState := &mockHotStateStore{returnAvg: &avg}
-	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
-
-	// Fill the alertQueue completely
-	for i := 0; i < cap(processor.alertQueue); i++ {
-		processor.alertQueue <- &alertTask{req: &eventpb.AlertRequest{UserId: "dummy"}}
-	}
-
-	// Trigger another anomaly when queue is full: must NOT block or fail gRPC call
-	reqAnomaly := &eventpb.Event{
-		UserId:    "user-full",
-		EventType: "transaction",
-		Value:     100.0, // Anomaly
-		Timestamp: time.Now().Unix(),
-		TraceId:   "trace-full-queue",
-	}
-
-	res, err := processor.ProcessEvent(context.Background(), reqAnomaly)
-	if err != nil {
-		t.Fatalf("expected no error when alert queue is full, got %v", err)
-	}
-	if !res.Success {
-		t.Errorf("expected success=true")
 	}
 }
 
@@ -501,10 +702,6 @@ func (m *memoryHotStateStore) CommitEvent(ctx context.Context, userID string, va
 	return nil
 }
 
-func (m *memoryHotStateStore) UpdateAndComputeAverage(ctx context.Context, userID string, value float64, traceID string) *float64 {
-	return nil
-}
-
 func (m *memoryHotStateStore) Close() error {
 	return nil
 }
@@ -512,10 +709,9 @@ func (m *memoryHotStateStore) Close() error {
 func TestEdgeCase_OutlierFiltering_SubsequentEventsCleanBaseline(t *testing.T) {
 	memStore := &memoryHotStateStore{window: make([]float64, 0)}
 	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(memStore, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(memStore, mockRepo, mockNotifier, testConfig(), testLogger())
 
 	// 1. First event: Outlier 5000.0 on cold start
 	ev1 := &eventpb.Event{
@@ -532,7 +728,6 @@ func TestEdgeCase_OutlierFiltering_SubsequentEventsCleanBaseline(t *testing.T) {
 	if !res1.IsAnomaly {
 		t.Errorf("expected first event 5000.0 to be detected as anomaly via Tier 2 fallback")
 	}
-	// Because it's an anomaly, outlier filtering must NOT append it to the window
 	if len(memStore.window) != 0 {
 		t.Errorf("expected 0 items in window after anomaly event, got %d", len(memStore.window))
 	}
@@ -552,7 +747,6 @@ func TestEdgeCase_OutlierFiltering_SubsequentEventsCleanBaseline(t *testing.T) {
 	if res2.IsAnomaly {
 		t.Errorf("expected 100.0 to be normal, got is_anomaly=true")
 	}
-	// Normal value committed to window
 	if len(memStore.window) != 1 || memStore.window[0] != 100.0 {
 		t.Errorf("expected window to contain [100.0], got %v", memStore.window)
 	}
@@ -582,10 +776,9 @@ func TestEdgeCase_DualWrite_DBFailureLeavesRedisUnmutated(t *testing.T) {
 	mockRepo := &mockEventRepository{
 		returnErr: errors.New("simulated postgres connection refused"),
 	}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
 
 	req := &eventpb.Event{
 		UserId:    "user-db-fail",
@@ -608,85 +801,8 @@ func TestEdgeCase_DualWrite_DBFailureLeavesRedisUnmutated(t *testing.T) {
 		t.Errorf("expected codes.Unavailable, got %v", err)
 	}
 
-	// Core Dual-Write Guarantee: Redis CommitEvent was NEVER called!
 	if mockHotState.committedCount != 0 {
 		t.Fatalf("DUAL WRITE VIOLATION: Redis CommitEvent was called %d times despite DB failure!", mockHotState.committedCount)
-	}
-}
-
-func TestEventProcessor_StopIdempotency(t *testing.T) {
-	mockHotState := &mockHotStateStore{}
-	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-
-	// Calling Stop() once
-	processor.Stop()
-
-	// Calling Stop() again should NOT panic
-	processor.Stop()
-}
-
-func TestEventProcessor_StopDrainsAlertQueue(t *testing.T) {
-	mockHotState := &mockHotStateStore{}
-	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-
-	// Enqueue tasks directly into alertQueue
-	for i := 0; i < 10; i++ {
-		processor.alertQueue <- &alertTask{
-			req: &eventpb.AlertRequest{
-				UserId:     "user-drain",
-				EventType:  "drain",
-				EventValue: float64(i),
-				IsAnomaly:  true,
-			},
-		}
-	}
-
-	// Stop should wait until all queued tasks are processed
-	processor.Stop()
-
-	mockNotif.mu.Lock()
-	count := len(mockNotif.sentAlerts)
-	mockNotif.mu.Unlock()
-
-	if count != 10 {
-		t.Fatalf("expected all 10 buffered alerts to be drained on Stop(), got %d", count)
-	}
-}
-
-func TestProcessEvent_DuplicateReplaySkipsRedisCommit(t *testing.T) {
-	avg := 50.0
-	mockHotState := &mockHotStateStore{returnAvg: &avg}
-	mockRepo := &mockEventRepository{isDuplicate: true} // Simulates ON CONFLICT DO NOTHING
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
-
-	req := &eventpb.Event{
-		UserId:    "user-replay",
-		EventType: "txn",
-		Value:     60.0,
-		Timestamp: time.Now().Unix(),
-		TraceId:   "trace-replay-dup",
-	}
-
-	res, err := processor.ProcessEvent(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error on duplicate replay: %v", err)
-	}
-	if !res.Success {
-		t.Errorf("expected success true for duplicate event")
-	}
-
-	// Verify that Redis was NOT committed for the duplicate
-	if mockHotState.committedCount != 0 {
-		t.Errorf("expected Redis CommitEvent to be skipped for duplicate replay, but was called %d times", mockHotState.committedCount)
 	}
 }
 
@@ -694,10 +810,9 @@ func TestProcessEvent_PreservesCallerTraceIDUnderActiveOTelSpan(t *testing.T) {
 	avg := 50.0
 	mockHotState := &mockHotStateStore{returnAvg: &avg}
 	mockRepo := &mockEventRepository{}
-	mockNotif := &mockNotificationClient{}
+	mockNotifier := &mockAlertNotifier{}
 
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
+	processor := NewEventProcessor(mockHotState, mockRepo, mockNotifier, testConfig(), testLogger())
 
 	otelHex := "4bf92f3577b34da6a3ce929d0e0e4736"
 	otelTID, _ := trace.TraceIDFromHex(otelHex)
@@ -727,43 +842,6 @@ func TestProcessEvent_PreservesCallerTraceIDUnderActiveOTelSpan(t *testing.T) {
 	}
 }
 
-func TestProcessEvent_DuplicateAnomalySkipsAlertDispatch(t *testing.T) {
-	avg := 50.0
-	mockHotState := &mockHotStateStore{returnAvg: &avg}
-	mockRepo := &mockEventRepository{isDuplicate: true}
-	mockNotif := &mockNotificationClient{}
-
-	processor := NewEventProcessor(mockHotState, mockRepo, mockNotif, testConfig(), testLogger())
-	defer processor.Stop()
-
-	req := &eventpb.Event{
-		UserId:    "user-dup-anomaly",
-		EventType: "transaction",
-		Value:     500.0,
-		Timestamp: time.Now().Unix(),
-		TraceId:   "dup-anomaly-key",
-	}
-
-	res, err := processor.ProcessEvent(context.Background(), req)
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if !res.Success {
-		t.Fatal("expected success=true")
-	}
-
-	processor.Stop()
-
-	mockNotif.mu.Lock()
-	defer mockNotif.mu.Unlock()
-	if len(mockNotif.sentAlerts) != 0 {
-		t.Fatalf("expected 0 alerts dispatched for duplicate replayed anomaly, got %d", len(mockNotif.sentAlerts))
-	}
-	if mockHotState.committedCount != 0 {
-		t.Fatalf("expected 0 Redis commits for duplicate replayed anomaly, got %d", mockHotState.committedCount)
-	}
-}
-
 type cancelOnFirstCommitStore struct {
 	cancel  context.CancelFunc
 	commits atomic.Int32
@@ -777,9 +855,6 @@ func (c *cancelOnFirstCommitStore) CommitEvent(ctx context.Context, userID strin
 	c.cancel()
 	return errors.New("redis timeout")
 }
-func (c *cancelOnFirstCommitStore) UpdateAndComputeAverage(ctx context.Context, userID string, value float64, traceID string) *float64 {
-	return nil
-}
 func (c *cancelOnFirstCommitStore) Close() error { return nil }
 
 func TestProcessEvent_RedisCommitRetryStopsImmediatelyOnContextCancel(t *testing.T) {
@@ -789,7 +864,6 @@ func TestProcessEvent_RedisCommitRetryStopsImmediatelyOnContextCancel(t *testing
 	store := &cancelOnFirstCommitStore{cancel: cancel}
 	repo := &mockEventRepository{}
 	processor := NewEventProcessor(store, repo, nil, testConfig(), testLogger())
-	defer processor.Stop()
 
 	req := &eventpb.Event{
 		UserId:    "user-cancel",
@@ -831,16 +905,12 @@ func (o *overlapDetectingHotState) CommitEvent(ctx context.Context, userID strin
 	return nil
 }
 
-func (o *overlapDetectingHotState) UpdateAndComputeAverage(ctx context.Context, userID string, value float64, traceID string) *float64 {
-	return nil
-}
 func (o *overlapDetectingHotState) Close() error { return nil }
 
 func TestProcessEvent_PerUserConcurrencySerialization(t *testing.T) {
 	store := &overlapDetectingHotState{inFlight: make(map[string]int)}
 	repo := &mockEventRepository{}
 	processor := NewEventProcessor(store, repo, nil, testConfig(), testLogger())
-	defer processor.Stop()
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
@@ -865,35 +935,8 @@ func TestProcessEvent_PerUserConcurrencySerialization(t *testing.T) {
 	}
 }
 
-type hangingNotificationClient struct{}
-
-func (h *hangingNotificationClient) SendAlert(ctx context.Context, in *eventpb.AlertRequest, opts ...grpc.CallOption) (*eventpb.AlertResponse, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func TestEventProcessor_StopBoundedDrainWithHangingNotification(t *testing.T) {
-	processor := NewEventProcessor(&mockHotStateStore{}, &mockEventRepository{}, &hangingNotificationClient{}, testConfig(), testLogger())
-	processor.drainTimeout = 150 * time.Millisecond
-
-	for i := 0; i < 50; i++ {
-		processor.alertQueue <- &alertTask{
-			req: &eventpb.AlertRequest{UserId: "u-hang", EventType: "txn"},
-		}
-	}
-
-	start := time.Now()
-	processor.Stop()
-	elapsed := time.Since(start)
-
-	if elapsed > 1*time.Second {
-		t.Fatalf("expected Stop() to respect bounded drain timeout, took %v", elapsed)
-	}
-}
-
 func TestProcessEvent_RejectsEmptyEventTypeAndWhitespaceUserID(t *testing.T) {
 	processor := NewEventProcessor(&mockHotStateStore{}, &mockEventRepository{}, nil, testConfig(), testLogger())
-	defer processor.Stop()
 
 	if _, err := processor.ProcessEvent(context.Background(), &eventpb.Event{UserId: "   ", EventType: "txn", Value: 10}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for whitespace user_id, got %v", err)
@@ -901,4 +944,116 @@ func TestProcessEvent_RejectsEmptyEventTypeAndWhitespaceUserID(t *testing.T) {
 	if _, err := processor.ProcessEvent(context.Background(), &eventpb.Event{UserId: "u1", EventType: "   ", Value: 10}); status.Code(err) != codes.InvalidArgument {
 		t.Fatalf("expected InvalidArgument for empty event_type, got %v", err)
 	}
+}
+
+func TestProcessEvent_RejectsNulBytes(t *testing.T) {
+	processor := NewEventProcessor(&mockHotStateStore{}, &mockEventRepository{}, nil, testConfig(), testLogger())
+
+	for name, ev := range map[string]*eventpb.Event{
+		"nul in user_id":    {UserId: "u\x001", EventType: "txn", Value: 10},
+		"nul in event_type": {UserId: "u1", EventType: "tx\x00n", Value: 10},
+		"nul in trace_id":   {UserId: "u1", EventType: "txn", TraceId: "tr\x00ace", Value: 10},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := processor.ProcessEvent(context.Background(), ev); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("%s: expected codes.InvalidArgument, got %v", name, err)
+			}
+		})
+	}
+}
+
+func TestProcessEvent_LogsAccurateRedisCommittedState(t *testing.T) {
+	extractFinalLogEntry := func(t *testing.T, buf *bytes.Buffer) map[string]any {
+		t.Helper()
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		if len(lines) == 0 || lines[0] == "" {
+			t.Fatal("expected structured JSON log output, got empty buffer")
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
+			t.Fatalf("failed to decode log JSON %q: %v", lines[len(lines)-1], err)
+		}
+		return entry
+	}
+
+	t.Run("fresh event logs redis_committed=true after MarkRedisCommitted succeeds", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		avg := 50.0
+		processor := NewEventProcessor(&mockHotStateStore{returnAvg: &avg}, &mockEventRepository{}, nil, testConfig(), logger)
+
+		_, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+			UserId:    "user-log-fresh",
+			EventType: "transaction",
+			Value:     60.0,
+			Timestamp: time.Now().Unix(),
+			TraceId:   "trace-log-fresh",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		entry := extractFinalLogEntry(t, &buf)
+		committed, ok := entry["redis_committed"].(bool)
+		if !ok || !committed {
+			t.Fatalf("expected redis_committed=true in log entry %v", entry)
+		}
+	})
+
+	t.Run("replay recovery logs redis_committed=true when MarkRedisCommitted succeeds", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		avg := 50.0
+		repo := &mockEventRepository{
+			saveResultSet: true,
+			saveResult: SaveResult{
+				Inserted:       false,
+				RedisCommitted: false,
+				IsAnomaly:      false,
+			},
+		}
+		processor := NewEventProcessor(&mockHotStateStore{returnAvg: &avg}, repo, nil, testConfig(), logger)
+
+		_, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+			UserId:    "user-log-replay",
+			EventType: "transaction",
+			Value:     60.0,
+			Timestamp: time.Now().Unix(),
+			TraceId:   "trace-log-replay",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		entry := extractFinalLogEntry(t, &buf)
+		committed, ok := entry["redis_committed"].(bool)
+		if !ok || !committed {
+			t.Fatalf("expected redis_committed=true on replay recovery, got %v", entry)
+		}
+	})
+
+	t.Run("commit failure keeps redis_committed=false in log entry", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		avg := 50.0
+		hotState := &mockHotStateStore{returnAvg: &avg, commitErr: errors.New("redis unavailable")}
+		processor := NewEventProcessor(hotState, &mockEventRepository{}, nil, testConfig(), logger)
+
+		_, err := processor.ProcessEvent(context.Background(), &eventpb.Event{
+			UserId:    "user-log-fail",
+			EventType: "transaction",
+			Value:     60.0,
+			Timestamp: time.Now().Unix(),
+			TraceId:   "trace-log-fail",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+
+		entry := extractFinalLogEntry(t, &buf)
+		committed, ok := entry["redis_committed"].(bool)
+		if !ok || committed {
+			t.Fatalf("expected redis_committed=false on CommitEvent failure, got %v", entry)
+		}
+	})
 }

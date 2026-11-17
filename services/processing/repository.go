@@ -21,6 +21,7 @@ const (
 type SaveResult struct {
 	Inserted       bool
 	RedisCommitted bool
+	IsAnomaly      bool
 }
 
 type OutboxAlert struct {
@@ -51,7 +52,12 @@ type ProcessedEventRecord struct {
 }
 
 type EventRepository interface {
-	SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord) (bool, error)
+	SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord, alert *OutboxAlert) (SaveResult, error)
+	Ping(ctx context.Context) error
+	MarkRedisCommitted(ctx context.Context, traceID string) error
+	ClaimAlertOutbox(ctx context.Context, limit int, leaseTTL time.Duration) ([]OutboxAlertRecord, error)
+	CompleteAlertOutbox(ctx context.Context, id int64, leaseToken int64) error
+	RescheduleAlertOutbox(ctx context.Context, id int64, leaseToken int64, attempts int, nextAttempt time.Time, lastErr string, dead bool) error
 	Close()
 }
 
@@ -103,17 +109,8 @@ func (r *PostgresEventRepository) Ping(ctx context.Context) error {
 	return r.pool.Ping(ctx)
 }
 
-func (r *PostgresEventRepository) SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord) (bool, error) {
-	if r.pool == nil {
-		return false, fmt.Errorf("postgres connection pool is not initialized")
-	}
-
-	eventTS := record.EventTimestamp.UTC()
-	if record.EventTimestamp.IsZero() {
-		eventTS = time.Now().UTC()
-	}
-
-	query := `
+const (
+	insertProcessedEventQuery = `
 		INSERT INTO processed_events (
 			user_id,
 			event_type,
@@ -128,8 +125,49 @@ func (r *PostgresEventRepository) SaveProcessedEvent(ctx context.Context, record
 		RETURNING id;
 	`
 
+	insertAlertOutboxQuery = `
+		INSERT INTO alert_outbox (
+			trace_id,
+			user_id,
+			event_type,
+			event_value,
+			event_timestamp,
+			traceparent,
+			tracestate
+		) VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (trace_id) DO NOTHING;
+	`
+
+	selectRedisCommittedQuery = `
+		SELECT redis_committed, is_anomaly FROM processed_events WHERE trace_id = $1;
+	`
+)
+
+func (r *PostgresEventRepository) SaveProcessedEvent(ctx context.Context, record *ProcessedEventRecord, alert *OutboxAlert) (SaveResult, error) {
+	if r.pool == nil {
+		return SaveResult{}, fmt.Errorf("postgres connection pool is not initialized")
+	}
+	if record == nil {
+		return SaveResult{}, fmt.Errorf("processed event record is nil")
+	}
+
+	eventTS := record.EventTimestamp.UTC()
+	if record.EventTimestamp.IsZero() {
+		eventTS = time.Now().UTC()
+	}
+
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return SaveResult{}, fmt.Errorf("begin save processed event tx: %w", err)
+	}
+	defer func() {
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
+	}()
+
 	var id int64
-	err := r.pool.QueryRow(ctx, query,
+	err = tx.QueryRow(ctx, insertProcessedEventQuery,
 		record.UserID,
 		record.EventType,
 		record.EventValue,
@@ -140,13 +178,45 @@ func (r *PostgresEventRepository) SaveProcessedEvent(ctx context.Context, record
 	).Scan(&id)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Duplicate event dropped cleanly via ON CONFLICT DO NOTHING
-			return false, nil
+			// Duplicate event: inspect redis_committed and persisted is_anomaly verdict inside the same transaction
+			var (
+				redisCommitted bool
+				isAnomaly      bool
+			)
+			if selectErr := tx.QueryRow(ctx, selectRedisCommittedQuery, record.TraceID).Scan(&redisCommitted, &isAnomaly); selectErr != nil {
+				return SaveResult{}, fmt.Errorf("select redis_committed failed: %w", selectErr)
+			}
+			if commitErr := tx.Commit(ctx); commitErr != nil {
+				return SaveResult{}, fmt.Errorf("commit duplicate save processed event tx: %w", commitErr)
+			}
+			return SaveResult{Inserted: false, RedisCommitted: redisCommitted, IsAnomaly: isAnomaly}, nil
 		}
-		return false, fmt.Errorf("db insert failed: %w", err)
+		return SaveResult{}, fmt.Errorf("db insert failed: %w", err)
 	}
 
-	return true, nil
+	if alert != nil {
+		alertTS := alert.EventTimestamp.UTC()
+		if alert.EventTimestamp.IsZero() {
+			alertTS = eventTS
+		}
+		if _, execErr := tx.Exec(ctx, insertAlertOutboxQuery,
+			alert.TraceID,
+			alert.UserID,
+			alert.EventType,
+			alert.EventValue,
+			alertTS,
+			alert.Traceparent,
+			alert.Tracestate,
+		); execErr != nil {
+			return SaveResult{}, fmt.Errorf("alert outbox insert failed: %w", execErr)
+		}
+	}
+
+	if commitErr := tx.Commit(ctx); commitErr != nil {
+		return SaveResult{}, fmt.Errorf("commit save processed event tx: %w", commitErr)
+	}
+
+	return SaveResult{Inserted: true, RedisCommitted: false, IsAnomaly: record.IsAnomaly}, nil
 }
 
 func (r *PostgresEventRepository) MarkRedisCommitted(ctx context.Context, traceID string) error {
@@ -184,7 +254,9 @@ func (r *PostgresEventRepository) ClaimAlertOutbox(ctx context.Context, limit in
 		return nil, fmt.Errorf("begin claim alert outbox tx: %w", err)
 	}
 	defer func() {
-		_ = tx.Rollback(ctx)
+		rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = tx.Rollback(rollbackCtx)
 	}()
 
 	rows, err := tx.Query(ctx, claimAlertOutboxQuery, limit, leaseMillis)

@@ -10,46 +10,36 @@ import (
 	"log/slog"
 	"math"
 	"strings"
-	"sync"
 	"time"
 
 	eventpb "surges-entry/proto/gen/event"
 
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
-const (
-	userLockStripes     = 256
-	defaultDrainTimeout = 5 * time.Second
-)
+const userLockStripes = 256
 
 type NotificationClient interface {
 	SendAlert(ctx context.Context, in *eventpb.AlertRequest, opts ...grpc.CallOption) (*eventpb.AlertResponse, error)
 }
 
-type alertTask struct {
-	req     *eventpb.AlertRequest
-	spanCtx trace.SpanContext
+type AlertNotifier interface {
+	Notify()
 }
 
 type EventProcessor struct {
 	eventpb.UnimplementedProcessingServiceServer
-	hotState           HotStateStore
-	repo               EventRepository
-	notificationClient NotificationClient
-	config             Config
-	logger             *slog.Logger
-	alertQueue         chan *alertTask
-	stopWorkers        chan struct{}
-	stopOnce           sync.Once
-	workerWg           sync.WaitGroup
-	workerCtx          context.Context
-	workerCancel       context.CancelFunc
-	drainTimeout       time.Duration
-	userLocks          [userLockStripes]chan struct{}
+	hotState      HotStateStore
+	repo          EventRepository
+	alertNotifier AlertNotifier
+	config        Config
+	logger        *slog.Logger
+	userLocks     [userLockStripes]chan struct{}
 }
 
 func generateFallbackTraceID() string {
@@ -63,7 +53,7 @@ func generateFallbackTraceID() string {
 func NewEventProcessor(
 	hotState HotStateStore,
 	repo EventRepository,
-	notificationClient NotificationClient,
+	alertNotifier AlertNotifier,
 	config Config,
 	logger *slog.Logger,
 ) *EventProcessor {
@@ -71,27 +61,16 @@ func NewEventProcessor(
 		logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 
-	workerCtx, workerCancel := context.WithCancel(context.Background())
-
 	p := &EventProcessor{
-		hotState:           hotState,
-		repo:               repo,
-		notificationClient: notificationClient,
-		config:             config,
-		logger:             logger,
-		alertQueue:         make(chan *alertTask, 1000),
-		stopWorkers:        make(chan struct{}),
-		workerCtx:          workerCtx,
-		workerCancel:       workerCancel,
-		drainTimeout:       defaultDrainTimeout,
+		hotState:      hotState,
+		repo:          repo,
+		alertNotifier: alertNotifier,
+		config:        config,
+		logger:        logger,
 	}
 
 	for i := range p.userLocks {
 		p.userLocks[i] = make(chan struct{}, 1)
-	}
-
-	if notificationClient != nil {
-		p.startAlertWorkers(4)
 	}
 
 	return p
@@ -115,121 +94,21 @@ func (s *EventProcessor) acquireUserLock(ctx context.Context, userID string) (fu
 	}
 }
 
-func (s *EventProcessor) startAlertWorkers(numWorkers int) {
-	for i := 0; i < numWorkers; i++ {
-		s.workerWg.Add(1)
-		go func() {
-			defer s.workerWg.Done()
-			for {
-				// Prioritize shutdown signal so workers deterministically enter drain mode
-				select {
-				case <-s.stopWorkers:
-					s.drainAlertQueue()
-					return
-				default:
-				}
-
-				select {
-				case <-s.stopWorkers:
-					s.drainAlertQueue()
-					return
-				case task := <-s.alertQueue:
-					s.dispatchAlertWithParent(s.workerCtx, task)
-				}
-			}
-		}()
-	}
-}
-
-func (s *EventProcessor) drainAlertQueue() {
-	for {
-		if s.workerCtx != nil && s.workerCtx.Err() != nil {
-			return
-		}
-		select {
-		case task := <-s.alertQueue:
-			s.dispatchAlertWithParent(s.workerCtx, task)
-		default:
-			return
-		}
-	}
-}
-
-func (s *EventProcessor) dispatchAlertWithParent(parentCtx context.Context, task *alertTask) {
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	if parentCtx.Err() != nil {
-		return
-	}
-
-	workerCtx := parentCtx
-	if task.spanCtx.IsValid() {
-		// Use ContextWithSpanContext to propagate in-process OpenTelemetry span metadata to worker
-		workerCtx = trace.ContextWithSpanContext(workerCtx, task.spanCtx)
-	}
-	ctx, cancel := context.WithTimeout(workerCtx, 3*time.Second)
-	defer cancel()
-
-	_, err := s.notificationClient.SendAlert(ctx, task.req)
-	if err != nil {
-		s.logger.WarnContext(ctx, "failed to dispatch alert to notification service",
-			"user_id", task.req.UserId,
-			"trace_id", task.req.TraceId,
-			"error", err,
-		)
-	} else {
-		s.logger.InfoContext(ctx, "anomaly alert dispatched to notification service",
-			"user_id", task.req.UserId,
-			"trace_id", task.req.TraceId,
-		)
-	}
-}
-
-func (s *EventProcessor) Stop() {
-	s.stopOnce.Do(func() {
-		timeout := s.drainTimeout
-		if timeout <= 0 {
-			timeout = defaultDrainTimeout
-		}
-
-		close(s.stopWorkers)
-
-		done := make(chan struct{})
-		go func() {
-			s.workerWg.Wait()
-			close(done)
-		}()
-
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-
-		select {
-		case <-done:
-			if s.workerCancel != nil {
-				s.workerCancel()
-			}
-		case <-timer.C:
-			// Drain deadline exceeded: cancel all in-flight and remaining dispatches cleanly
-			if s.workerCancel != nil {
-				s.workerCancel()
-			}
-			<-done
-		}
-	})
-}
-
 func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (*eventpb.ProcessResponse, error) {
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "empty request payload")
 	}
 
-	if strings.TrimSpace(req.UserId) == "" {
-		return nil, status.Error(codes.InvalidArgument, "missing user_id in event")
+	if strings.TrimSpace(req.UserId) == "" || strings.IndexByte(req.UserId, 0) >= 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid or missing user_id in event")
 	}
 
-	if strings.TrimSpace(req.EventType) == "" {
-		return nil, status.Error(codes.InvalidArgument, "missing event_type in event")
+	if strings.TrimSpace(req.EventType) == "" || strings.IndexByte(req.EventType, 0) >= 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid or missing event_type in event")
+	}
+
+	if strings.IndexByte(req.TraceId, 0) >= 0 {
+		return nil, status.Error(codes.InvalidArgument, "invalid trace_id containing NUL byte")
 	}
 
 	// Poison pill protection: Prevent out-of-range floats from crashing PostgreSQL DECIMAL(10,2)
@@ -273,7 +152,7 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 	// 2. Anomaly detection: Two-tier evaluation against pre-existing window
 	isAnomaly := DetermineAnomaly(req.Value, rollingAvg, s.config.DeviationMultiplier, s.config.FallbackThreshold)
 
-	// 3. PostgreSQL persistence: Durable audit record with retry and idempotency
+	// 3. PostgreSQL transactional persistence: Processed event + alert_outbox in one ACID transaction
 	var eventTime time.Time
 	if req.Timestamp > 0 {
 		eventTime = time.Unix(req.Timestamp, 0).UTC()
@@ -291,13 +170,28 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 		EventTimestamp: eventTime,
 	}
 
-	var inserted bool
+	var outboxAlert *OutboxAlert
+	if isAnomaly {
+		carrier := propagation.MapCarrier{}
+		otel.GetTextMapPropagator().Inject(ctx, carrier)
+		outboxAlert = &OutboxAlert{
+			TraceID:        traceID,
+			UserID:         req.UserId,
+			EventType:      req.EventType,
+			EventValue:     req.Value,
+			EventTimestamp: eventTime,
+			Traceparent:    carrier.Get("traceparent"),
+			Tracestate:     carrier.Get("tracestate"),
+		}
+	}
+
+	var saveRes SaveResult
 	var dbErr error
 	backoff := 50 * time.Millisecond
 	maxAttempts := 3
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		inserted, dbErr = s.repo.SaveProcessedEvent(ctx, record)
+		saveRes, dbErr = s.repo.SaveProcessedEvent(ctx, record, outboxAlert)
 		if dbErr == nil {
 			break
 		}
@@ -331,8 +225,16 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 		return nil, status.Errorf(codes.Unavailable, "database persistence failed: %v", dbErr)
 	}
 
-	// 4. Redis Hot State Commit: Executed ONLY after successful database write and ONLY if inserted (prevents replay contamination)
-	if inserted {
+	// On duplicate replay, preserve PostgreSQL's persisted is_anomaly verdict so recovery
+	// commits to Redis and ProcessResponse remain consistent with the original decision.
+	if !saveRes.Inserted {
+		isAnomaly = saveRes.IsAnomaly
+	}
+
+	redisCommitted := saveRes.RedisCommitted
+
+	// 4. Redis Hot State Commit: Execute on initial insert OR on replay recovery when redis_committed is still false.
+	if saveRes.Inserted || !saveRes.RedisCommitted {
 		var commitErr error
 		commitBackoff := 50 * time.Millisecond
 	commitLoop:
@@ -359,6 +261,14 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 				"trace_id", traceID,
 				"error", commitErr,
 			)
+		} else if markErr := s.repo.MarkRedisCommitted(ctx, traceID); markErr != nil {
+			s.logger.WarnContext(ctx, "failed to mark redis_committed in postgres (hot state already committed)",
+				"user_id", req.UserId,
+				"trace_id", traceID,
+				"error", markErr,
+			)
+		} else {
+			redisCommitted = true
 		}
 	} else {
 		s.logger.InfoContext(ctx, "skipping redis hot state commit and alert dispatch for duplicate replayed event",
@@ -367,39 +277,9 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 		)
 	}
 
-	// 5. Notification trigger: Asynchronously queue alert ONLY for newly inserted anomalies (prevents duplicate alerts on replay)
-	if inserted && isAnomaly && s.notificationClient != nil {
-		select {
-		case <-s.stopWorkers:
-			s.logger.WarnContext(ctx, "processor stopping, skipping notification enqueue",
-				"user_id", req.UserId,
-				"trace_id", traceID,
-			)
-		default:
-			alertReq := &eventpb.AlertRequest{
-				UserId:     req.UserId,
-				EventType:  req.EventType,
-				EventValue: req.Value,
-				IsAnomaly:  true,
-				TraceId:    traceID,
-				Timestamp:  eventTime.Unix(),
-			}
-
-			task := &alertTask{
-				req:     alertReq,
-				spanCtx: span.SpanContext(),
-			}
-
-			select {
-			case s.alertQueue <- task:
-				// Queued asynchronously with preserved OpenTelemetry span context
-			default:
-				s.logger.WarnContext(ctx, "alert queue full, dropping notification dispatch",
-					"user_id", req.UserId,
-					"trace_id", traceID,
-				)
-			}
-		}
+	// 5. Outbox relay wake-up: Notify ONLY for newly inserted anomalies (prevents duplicate alerts on replay)
+	if saveRes.Inserted && isAnomaly && s.alertNotifier != nil {
+		s.alertNotifier.Notify()
 	}
 
 	logAttrs := []any{
@@ -409,7 +289,8 @@ func (s *EventProcessor) ProcessEvent(ctx context.Context, req *eventpb.Event) (
 		"value", req.Value,
 		"rolling_avg", rollingAvg,
 		"is_anomaly", isAnomaly,
-		"inserted", inserted,
+		"inserted", saveRes.Inserted,
+		"redis_committed", redisCommitted,
 	}
 	if otelTraceID != "" {
 		logAttrs = append(logAttrs, "otel_trace_id", otelTraceID)

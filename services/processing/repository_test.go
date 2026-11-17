@@ -46,16 +46,50 @@ func TestPostgresEventRepository_CloseNil(t *testing.T) {
 
 func TestPostgresEventRepository_SaveProcessedEvent_NilPool(t *testing.T) {
 	repo := &PostgresEventRepository{pool: nil, logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	inserted, err := repo.SaveProcessedEvent(context.Background(), &ProcessedEventRecord{
+	res, err := repo.SaveProcessedEvent(context.Background(), &ProcessedEventRecord{
 		UserID:     "user-1",
 		EventType:  "login",
 		EventValue: 10,
+		TraceID:    "trace-nil-pool",
+	}, &OutboxAlert{
+		TraceID:        "trace-nil-pool",
+		UserID:         "user-1",
+		EventType:      "login",
+		EventValue:     10,
+		EventTimestamp: time.Now().UTC(),
 	})
 	if err == nil {
 		t.Error("expected error when saving to nil pool, got nil")
 	}
-	if inserted {
-		t.Error("expected inserted to be false on nil pool error")
+	if res.Inserted || res.RedisCommitted {
+		t.Errorf("expected zero SaveResult on nil pool error, got %+v", res)
+	}
+}
+
+func TestSaveProcessedEventSQL_TransactionalOutbox(t *testing.T) {
+	for _, token := range []string{
+		"INSERT INTO processed_events",
+		"ON CONFLICT (trace_id) DO NOTHING",
+		"RETURNING id",
+	} {
+		if !strings.Contains(insertProcessedEventQuery, token) {
+			t.Errorf("expected insertProcessedEventQuery to contain %q, got:\n%s", token, insertProcessedEventQuery)
+		}
+	}
+
+	for _, token := range []string{
+		"INSERT INTO alert_outbox",
+		"traceparent",
+		"tracestate",
+		"ON CONFLICT (trace_id) DO NOTHING",
+	} {
+		if !strings.Contains(insertAlertOutboxQuery, token) {
+			t.Errorf("expected insertAlertOutboxQuery to contain %q, got:\n%s", token, insertAlertOutboxQuery)
+		}
+	}
+
+	if !strings.Contains(selectRedisCommittedQuery, "SELECT redis_committed, is_anomaly FROM processed_events WHERE trace_id = $1") {
+		t.Errorf("expected selectRedisCommittedQuery to query redis_committed and is_anomaly by trace_id, got:\n%s", selectRedisCommittedQuery)
 	}
 }
 
