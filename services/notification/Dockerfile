@@ -5,7 +5,8 @@ WORKDIR /app
 
 ENV GOWORK=off
 
-# Copy dependent proto module and service code
+# Copy dependent proto and platform modules alongside service code
+COPY pkg/ ./pkg/
 COPY proto/ ./proto/
 COPY services/notification/ ./services/notification/
 
@@ -27,6 +28,6 @@ USER appuser
 EXPOSE 50052 8080
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/healthz || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://localhost:8080/readyz || exit 1
 
 ENTRYPOINT ["/app/notification"]

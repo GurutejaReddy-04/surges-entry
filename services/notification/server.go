@@ -18,6 +18,9 @@ type NotificationServer struct {
 }
 
 func NewNotificationServer(logger *slog.Logger) *NotificationServer {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &NotificationServer{
 		logger: logger,
 	}

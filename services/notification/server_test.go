@@ -168,3 +168,21 @@ func TestHealthCheck(t *testing.T) {
 		t.Errorf("expected status SERVING, got %v", resp.Status)
 	}
 }
+
+func TestNewNotificationServer_NilLoggerSafe(t *testing.T) {
+	server := NewNotificationServer(nil)
+	resp, err := server.SendAlert(context.Background(), &eventpb.AlertRequest{
+		UserId:     "user-nil-logger",
+		EventType:  "spike",
+		EventValue: 200.0,
+		IsAnomaly:  true,
+		TraceId:    "trace-nil-logger",
+		Timestamp:  time.Now().Unix(),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error with nil logger: %v", err)
+	}
+	if !resp.GetSuccess() {
+		t.Fatalf("expected Success=true, got false")
+	}
+}
