@@ -30,28 +30,43 @@ func generateTraceID() string {
 	return hex.EncodeToString(b)
 }
 
-func parseTimestamp(raw json.RawMessage) int64 {
+func normalizeUnixTimestamp(n int64) int64 {
+	// Normalize nanoseconds, microseconds, or milliseconds to Unix seconds
+	if n > 1e16 { // nanoseconds
+		return n / 1e9
+	}
+	if n > 1e14 { // microseconds
+		return n / 1e6
+	}
+	if n > 1e11 { // milliseconds
+		return n / 1e3
+	}
+	return n
+}
+
+func defaultTimestamp(fallbackTS int64) int64 {
+	if fallbackTS > 0 {
+		return normalizeUnixTimestamp(fallbackTS)
+	}
+	return time.Now().Unix()
+}
+
+func parseTimestamp(raw json.RawMessage, fallbackTS int64) int64 {
 	if len(raw) == 0 {
-		return time.Now().Unix()
+		return defaultTimestamp(fallbackTS)
 	}
 
 	str := strings.TrimSpace(strings.Trim(string(raw), "\""))
 	if str == "" || str == "null" {
-		return time.Now().Unix()
+		return defaultTimestamp(fallbackTS)
 	}
 
-	if n, err := strconv.ParseInt(str, 10, 64); err == nil {
-		// Normalize nanoseconds, microseconds, or milliseconds to Unix seconds
-		if n > 1e16 { // nanoseconds
-			return n / 1e9
-		}
-		if n > 1e14 { // microseconds
-			return n / 1e6
-		}
-		if n > 1e11 { // milliseconds
-			return n / 1e3
-		}
-		return n
+	if n, err := strconv.ParseInt(str, 10, 64); err == nil && n > 0 {
+		return normalizeUnixTimestamp(n)
+	}
+
+	if f, err := strconv.ParseFloat(str, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f > 0 && f < float64(math.MaxInt64) {
+		return normalizeUnixTimestamp(int64(f))
 	}
 
 	// Try RFC3339 / RFC3339Nano (e.g. from simulator)
@@ -62,20 +77,13 @@ func parseTimestamp(raw json.RawMessage) int64 {
 		return t.Unix()
 	}
 
-	return time.Now().Unix()
+	return defaultTimestamp(fallbackTS)
 }
 
-// ParseAndValidateEvent parses and validates a JSON event payload, generating a
-// random fallback trace_id if the payload does not include one.
-func ParseAndValidateEvent(data []byte) (*eventpb.Event, error) {
-	return ParseAndValidateEventWithFallback(data, "")
-}
-
-// ParseAndValidateEventWithFallback parses and validates a JSON event payload.
-// When the payload omits trace_id, fallbackTraceID (if non-empty) is used so
-// Kafka consumers can supply a deterministic idempotency key derived from
-// (topic, partition, offset) that remains stable across replays.
-func ParseAndValidateEventWithFallback(data []byte, fallbackTraceID string) (*eventpb.Event, error) {
+// ParseAndValidateEvent parses and validates a JSON event payload.
+// When the payload omits trace_id or timestamp, fallbackTraceID and fallbackTimestamp
+// (when > 0) are used so Kafka consumer retries and replays remain deterministic.
+func ParseAndValidateEvent(data []byte, fallbackTraceID string, fallbackTimestamp int64) (*eventpb.Event, error) {
 	if len(data) == 0 {
 		return nil, errors.New("event payload is empty")
 	}
@@ -88,9 +96,19 @@ func ParseAndValidateEventWithFallback(data []byte, fallbackTraceID string) (*ev
 	if strings.TrimSpace(raw.UserID) == "" {
 		return nil, errors.New("event validation failed: missing user_id")
 	}
+	if strings.IndexByte(raw.UserID, 0) >= 0 {
+		return nil, errors.New("event validation failed: user_id contains NUL byte")
+	}
 
 	if strings.TrimSpace(raw.EventType) == "" {
 		return nil, errors.New("event validation failed: missing event_type")
+	}
+	if strings.IndexByte(raw.EventType, 0) >= 0 {
+		return nil, errors.New("event validation failed: event_type contains NUL byte")
+	}
+
+	if strings.IndexByte(raw.TraceID, 0) >= 0 {
+		return nil, errors.New("event validation failed: trace_id contains NUL byte")
 	}
 
 	// Poison pill protection: Prevent out-of-range floats from causing PostgreSQL DECIMAL(10,2) overflow
@@ -107,7 +125,7 @@ func ParseAndValidateEventWithFallback(data []byte, fallbackTraceID string) (*ev
 		}
 	}
 
-	ts := parseTimestamp(raw.Timestamp)
+	ts := parseTimestamp(raw.Timestamp, fallbackTimestamp)
 
 	return &eventpb.Event{
 		UserId:    raw.UserID,

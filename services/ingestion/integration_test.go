@@ -69,8 +69,15 @@ func TestEndToEndPipeline_KafkaToIngestionToProcessing(t *testing.T) {
 	}
 	defer conn.Close()
 
+	dlqSyncProducer, err := initDLQProducer([]string{broker})
+	if err != nil {
+		t.Fatalf("failed to create dlq sync producer: %v", err)
+	}
+	defer dlqSyncProducer.Close()
+
 	procClient := eventpb.NewProcessingServiceClient(conn)
-	handler := NewIngestionHandler(procClient, testLogger(), 5*time.Second)
+	readiness := &ReadinessTracker{}
+	handler := NewIngestionHandler(procClient, NewSaramaDLQProducer(dlqSyncProducer), "events.dlq", testLogger(), 5*time.Second, readiness)
 
 	// 4. Publish a test event to Kafka
 	testTopic := "events"
