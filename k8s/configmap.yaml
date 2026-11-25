@@ -6,13 +6,14 @@ metadata:
 data:
   # Route external dependencies on the local machine using host.docker.internal.
   # For Minikube with docker driver, you can alternatively use host.minikube.internal or $(minikube ip).
-  KAFKA_BROKERS: "host.docker.internal:9092"
+  KAFKA_BROKERS: "host.docker.internal:9094"
   KAFKA_TOPIC: "events"
+  KAFKA_DLQ_TOPIC: "events.dlq"
   KAFKA_CONSUMER_GROUP: "surges-entry-ingestion-group"
 
-  # In-cluster service-to-service gRPC endpoints (ClusterIP DNS)
-  PROCESSING_ADDR: "surges-entry-processing:50051"
-  NOTIFICATION_GRPC_ADDR: "surges-entry-notification:50052"
+  # In-cluster service-to-service gRPC endpoints (Headless DNS round-robin)
+  PROCESSING_ADDR: "dns:///surges-entry-processing:50051"
+  NOTIFICATION_GRPC_ADDR: "dns:///surges-entry-notification:50052"
 
   # External stateful caches running in Docker Compose on the host
   REDIS_ADDR: "host.docker.internal:6379"
@@ -24,6 +25,7 @@ data:
 
   # Observability
   OTEL_EXPORTER_OTLP_ENDPOINT: "host.docker.internal:4317"
+  OTEL_TRACES_SAMPLER_ARG: "0.1"
 
   # Service port settings
   HEALTH_PORT: "8080"

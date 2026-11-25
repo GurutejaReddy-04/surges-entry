@@ -6,7 +6,7 @@ metadata:
   labels:
     app: surges-entry-processing
 spec:
-  replicas: 1
+  replicas: 2
   selector:
     matchLabels:
       app: surges-entry-processing
@@ -15,6 +15,7 @@ spec:
       labels:
         app: surges-entry-processing
     spec:
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -22,7 +23,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: surges-entry-processing
-          image: surges-entry/processing:latest
+          image: surges-entry/processing:v1.0.0
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -46,9 +47,27 @@ spec:
                 secretKeyRef:
                   name: platform-secrets
                   key: POSTGRES_DSN
+            - name: INTERNAL_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: platform-secrets
+                  key: INTERNAL_AUTH_TOKEN
+            - name: GRPC_TLS_CA_FILE
+              value: "/etc/surges-entry/tls/ca.crt"
+            - name: GRPC_TLS_CERT_FILE
+              value: "/etc/surges-entry/tls/tls.crt"
+            - name: GRPC_TLS_KEY_FILE
+              value: "/etc/surges-entry/tls/tls.key"
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "sleep 5"]
           volumeMounts:
             - name: tmp-dir
               mountPath: /tmp
+            - name: tls-certs
+              mountPath: /etc/surges-entry/tls
+              readOnly: true
           resources:
             requests:
               cpu: 100m
@@ -58,7 +77,7 @@ spec:
               memory: 256Mi
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: 8080
             initialDelaySeconds: 10
             periodSeconds: 10
@@ -66,7 +85,7 @@ spec:
             failureThreshold: 3
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
             initialDelaySeconds: 5
             periodSeconds: 5
@@ -75,3 +94,6 @@ spec:
       volumes:
         - name: tmp-dir
           emptyDir: {}
+        - name: tls-certs
+          secret:
+            secretName: platform-tls

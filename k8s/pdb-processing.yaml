@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: surges-entry-processing-pdb
+  namespace: surges-entry
+  labels:
+    app: surges-entry-processing
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: surges-entry-processing

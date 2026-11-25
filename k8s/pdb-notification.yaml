@@ -1,0 +1,12 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: surges-entry-notification-pdb
+  namespace: surges-entry
+  labels:
+    app: surges-entry-notification
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: surges-entry-notification
