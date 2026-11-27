@@ -1,7 +1,7 @@
 # SurgesEntry — Microservice Stack (Local Docker Compose)
 services:
   notification:
-    image: surges-entry/notification:latest
+    image: surges-entry/notification:${IMAGE_TAG:-v1.0.0}
     build:
       context: .
       dockerfile: services/notification/Dockerfile
@@ -11,16 +11,25 @@ services:
     environment:
       GRPC_PORT: "50052"
       HEALTH_PORT: "8080"
+      INTERNAL_AUTH_TOKEN: "${INTERNAL_AUTH_TOKEN:?INTERNAL_AUTH_TOKEN is required. Copy .env.example to .env}"
+      ALLOW_INSECURE_GRPC: "${ALLOW_INSECURE_GRPC:-true}"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "notification-service"
+      OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-1.0}"
     depends_on:
       jaeger:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/readyz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     networks:
       - event-net
 
   processing:
-    image: surges-entry/processing:latest
+    image: surges-entry/processing:${IMAGE_TAG:-v1.0.0}
     build:
       context: .
       dockerfile: services/processing/Dockerfile
@@ -33,11 +42,14 @@ services:
       REDIS_ADDR: "redis:6379"
       POSTGRES_DSN: "postgres://${POSTGRES_USER:-eventplatform}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required. Copy .env.example to .env}@postgres:5432/${POSTGRES_DB:-eventplatform}?sslmode=disable"
       NOTIFICATION_GRPC_ADDR: "notification:50052"
+      INTERNAL_AUTH_TOKEN: "${INTERNAL_AUTH_TOKEN:?INTERNAL_AUTH_TOKEN is required. Copy .env.example to .env}"
+      ALLOW_INSECURE_GRPC: "${ALLOW_INSECURE_GRPC:-true}"
       FALLBACK_THRESHOLD: "1000.0"
       DEVIATION_MULTIPLIER: "1.5"
       REDIS_WINDOW_SIZE: "10"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "processing-service"
+      OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-1.0}"
     depends_on:
       redis:
         condition: service_healthy
@@ -47,11 +59,17 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/readyz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     networks:
       - event-net
 
   ingestion:
-    image: surges-entry/ingestion:latest
+    image: surges-entry/ingestion:${IMAGE_TAG:-v1.0.0}
     build:
       context: .
       dockerfile: services/ingestion/Dockerfile
@@ -59,11 +77,15 @@ services:
     environment:
       KAFKA_BROKERS: "kafka:29092"
       KAFKA_TOPIC: "events"
+      KAFKA_DLQ_TOPIC: "events.dlq"
       KAFKA_CONSUMER_GROUP: "surges-entry-ingestion-group"
       PROCESSING_ADDR: "processing:50051"
+      INTERNAL_AUTH_TOKEN: "${INTERNAL_AUTH_TOKEN:?INTERNAL_AUTH_TOKEN is required. Copy .env.example to .env}"
+      ALLOW_INSECURE_GRPC: "${ALLOW_INSECURE_GRPC:-true}"
       HEALTH_PORT: "8080"
       OTEL_EXPORTER_OTLP_ENDPOINT: "jaeger:4317"
       OTEL_SERVICE_NAME: "ingestion-service"
+      OTEL_TRACES_SAMPLER_ARG: "${OTEL_TRACES_SAMPLER_ARG:-1.0}"
     depends_on:
       kafka:
         condition: service_healthy
@@ -71,6 +93,12 @@ services:
         condition: service_healthy
       jaeger:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/readyz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
     networks:
       - event-net
 

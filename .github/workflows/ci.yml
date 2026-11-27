@@ -2,78 +2,90 @@ name: CI Pipeline
 
 on:
   push:
-    branches: [ master, main ]
+    branches: [ main ]
   pull_request:
-    branches: [ master, main ]
+    branches: [ main ]
 
 jobs:
-  # ── 1. Unit Tests ───────────────────────────────────────────────────────────
+  # 1. Unit Tests
   unit-tests:
     name: Unit Tests & Race Detection
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
+          go-version: '1.23'
           cache: true
+          cache-dependency-path: '**/go.sum'
 
       - name: Run Unit Tests
         run: |
-          go test -v -race ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
+          go test -v -race ./pkg/platform/... ./proto/... ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
 
-  # ── 2. Code Linting ─────────────────────────────────────────────────────────
+  # 2. Code Linting
   lint:
     name: Code Linting
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
+          go-version: '1.23'
           cache: true
+          cache-dependency-path: '**/go.sum'
+
+      - name: Check Formatting (gofmt)
+        run: |
+          unformatted=$(gofmt -l pkg proto services simulator)
+          if [ -n "$unformatted" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
 
       - name: Run Go Vet
         run: |
-          go vet ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
+          go vet ./pkg/platform/... ./proto/... ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
 
-  # ── 3. Binary Compilation ───────────────────────────────────────────────────
+  # 3. Binary Compilation
   build-binaries:
     name: Compile Binaries
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
+          go-version: '1.23'
           cache: true
+          cache-dependency-path: '**/go.sum'
 
       - name: Build All Go Modules
         run: |
-          go build ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
+          go build ./pkg/platform/... ./proto/... ./services/ingestion/... ./services/processing/... ./services/notification/... ./simulator/...
 
-  # ── 4. Container Builds ─────────────────────────────────────────────────────
+  # 4. Container Builds
   docker-build:
     name: Docker Container Builds
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Build Ingestion Image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: services/ingestion/Dockerfile
@@ -81,7 +93,7 @@ jobs:
           tags: surges-entry/ingestion:ci
 
       - name: Build Processing Image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: services/processing/Dockerfile
@@ -89,20 +101,20 @@ jobs:
           tags: surges-entry/processing:ci
 
       - name: Build Notification Image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: services/notification/Dockerfile
           push: false
           tags: surges-entry/notification:ci
 
-  # ── 5. Kubernetes Manifest Validation ───────────────────────────────────────
+  # 5. Kubernetes Manifest Validation
   k8s-validate:
     name: Kubernetes Manifest Validation
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Prepare Secret from Example Template
         run: |
@@ -111,6 +123,7 @@ jobs:
           sed -i 's/<DB_PASSWORD>/eventplatform/g' k8s/secret.yaml
           sed -i 's/<DB_HOST>/host.docker.internal/g' k8s/secret.yaml
           sed -i 's/<DB_NAME>/eventplatform/g' k8s/secret.yaml
+          sed -i 's/<YOUR_SHARED_SECRET_TOKEN>/ci-validation-token/g' k8s/secret.yaml
 
       - name: Install Kubeconform
         run: |
@@ -119,9 +132,9 @@ jobs:
 
       - name: Validate Kubernetes Manifests with Kubeconform
         run: |
-          kubeconform -strict -summary -kubernetes-version 1.28.0 k8s/namespace.yaml k8s/secret.yaml k8s/configmap.yaml k8s/deployment-*.yaml k8s/service-*.yaml
+          kubeconform -strict -summary -kubernetes-version 1.28.0 k8s/namespace.yaml k8s/secret.yaml k8s/configmap.yaml k8s/deployment-*.yaml k8s/service-*.yaml k8s/pdb-*.yaml
 
-  # ── 6. Live Integration Suite ───────────────────────────────────────────────
+  # 6. Live Integration Suite
   integration-tests:
     name: Live Integration Suite (Kafka, Redis, Postgres)
     runs-on: ubuntu-latest
@@ -152,13 +165,14 @@ jobs:
 
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.22'
+          go-version: '1.23'
           cache: true
+          cache-dependency-path: '**/go.sum'
 
       - name: Start Kafka KRaft Broker
         run: |
@@ -183,13 +197,20 @@ jobs:
 
           # Wait for Kafka to become responsive
           echo "Waiting for Kafka broker readiness..."
+          kafka_ready=false
           for i in {1..30}; do
             if docker exec kafka-ci kafka-topics --bootstrap-server localhost:9092 --list > /dev/null 2>&1; then
               echo "Kafka is healthy!"
+              kafka_ready=true
               break
             fi
             sleep 2
           done
+          if [ "$kafka_ready" != true ]; then
+            echo "Kafka failed to become ready within timeout" >&2
+            docker logs kafka-ci || true
+            exit 1
+          fi
 
       - name: Initialize PostgreSQL Schema
         env:
@@ -202,6 +223,8 @@ jobs:
           KAFKA_BROKER: localhost:9092
           REDIS_ADDR: localhost:6379
           POSTGRES_DSN: postgres://eventplatform:eventplatform_ci_password@localhost:5432/eventplatform?sslmode=disable
+          INTERNAL_AUTH_TOKEN: ci-integration-auth-token
+          ALLOW_INSECURE_GRPC: "true"
         run: |
           echo "Executing live integration tests against Kafka, Redis, and PostgreSQL..."
-          go test -v -tags=integration ./services/ingestion/... ./services/processing/...
+          go test -v -race -tags=integration ./services/ingestion/... ./services/processing/... ./simulator/...
